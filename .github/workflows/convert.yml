@@ -61,7 +61,7 @@ jobs:
           ONNX_MODEL: "yolo26.onnx"
           RKNN_MODEL: "yolo26_${{ inputs.imgsz || '640' }}_int8.rknn"
           IMG_SIZE: "${{ inputs.imgsz || '640' }}"
-          MAX_CALIB_IMAGES: "200"
+          MAX_CALIB_IMAGES: "400"
           CALIB_ZIP_URL: "${{ inputs.calib_zip_url || 'https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip' }}"
         run: python convert.py
 
