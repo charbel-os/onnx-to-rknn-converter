@@ -1,106 +1,189 @@
+import argparse
 import os
+import re
 import shutil
 import sys
 import urllib.request
 import zipfile
 from pathlib import Path
-from ultralytics import YOLO
+from typing import List, Optional
+
 from rknn.api import RKNN
+from ultralytics import YOLO
 
-PT_MODEL = os.getenv("PT_MODEL", "yolo26.pt")
-ONNX_MODEL = os.getenv("ONNX_MODEL", "yolo26.onnx")
-RKNN_MODEL = os.getenv("RKNN_MODEL", "yolo26_640_int8.rknn")
-DATASET_TXT = os.getenv("DATASET_TXT", "dataset.txt")
-IMG_SIZE = int(os.getenv("IMG_SIZE", "640"))
-MAX_CALIB_IMAGES = int(os.getenv("MAX_CALIB_IMAGES", "200"))
-
-CALIB_ZIP_URL = os.getenv(
-    "CALIB_ZIP_URL",
-    "https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip",
+DEFAULT_CALIB_ZIP_URL = (
+    "https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip"
 )
-CALIB_DOWNLOAD_DIR = Path(os.getenv("CALIB_DOWNLOAD_DIR", "_downloaded_calib"))
 
 
-def download_and_prepare_dataset() -> str:
-    """Downloads calibration archive directly and writes dataset.txt without local search."""
-    print(f"--> Downloading calibration dataset from: {CALIB_ZIP_URL}")
-    if CALIB_DOWNLOAD_DIR.exists():
-        shutil.rmtree(CALIB_DOWNLOAD_DIR)
-    CALIB_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+def parse_bool_env(name: str, default: bool = False) -> bool:
+    val = os.getenv(name)
+    if val is None:
+        return default
+    return val.strip().lower() in {"1", "true", "yes", "on"}
 
-    zip_path = CALIB_DOWNLOAD_DIR / "calib_dataset.zip"
-    extract_dir = CALIB_DOWNLOAD_DIR / "extracted"
-    extract_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        urllib.request.urlretrieve(CALIB_ZIP_URL, zip_path)
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(extract_dir)
-    except Exception as exc:
-        print(f"Error: Failed to download or extract calibration dataset: {exc}")
-        sys.exit(1)
-
+def collect_images_from_dir(root_dir: Path, max_images: int) -> List[str]:
     exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-    images = sorted(
+    return sorted(
         str(p.resolve())
-        for p in extract_dir.rglob("*")
+        for p in root_dir.rglob("*")
         if p.is_file() and p.suffix.lower() in exts
-    )[:MAX_CALIB_IMAGES]
+    )[:max_images]
+
+
+def prepare_calibration_dataset(
+    dataset_txt: str,
+    max_images: int,
+    calib_zip_url: Optional[str],
+    calib_dir: Optional[str],
+    download_dir: Path,
+) -> str:
+    """
+    Prepares dataset.txt from a custom domain zip URL (default) or an explicit local directory.
+    """
+    if calib_dir:
+        local_path = Path(calib_dir)
+        if not local_path.is_dir():
+            print(f"Error: Specified --calib-dir '{calib_dir}' does not exist.")
+            sys.exit(1)
+        images = collect_images_from_dir(local_path, max_images)
+        source_desc = f"local directory '{local_path}'"
+    else:
+        url = (calib_zip_url or DEFAULT_CALIB_ZIP_URL).strip()
+        print(f"--> Downloading domain calibration dataset from: {url}")
+        if download_dir.exists():
+            shutil.rmtree(download_dir)
+        download_dir.mkdir(parents=True, exist_ok=True)
+
+        zip_path = download_dir / "calib_domain.zip"
+        extract_dir = download_dir / "extracted"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            urllib.request.urlretrieve(url, zip_path)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(extract_dir)
+        except Exception as exc:
+            print(f"Error: Failed to download/extract calibration archive: {exc}")
+            sys.exit(1)
+
+        images = collect_images_from_dir(extract_dir, max_images)
+        source_desc = f"downloaded archive '{url}'"
 
     if not images:
-        print(f"Error: No image files found inside downloaded archive '{CALIB_ZIP_URL}'.")
+        print(f"Error: No valid calibration images found in {source_desc}.")
         sys.exit(1)
 
-    with open(DATASET_TXT, "w", encoding="utf-8") as f:
+    with open(dataset_txt, "w", encoding="utf-8") as f:
         f.write("\n".join(images) + "\n")
 
-    print(f"--> Prepared {len(images)} downloaded calibration images -> {DATASET_TXT}")
-    return DATASET_TXT
+    print(f"--> Prepared {len(images)} calibration images from {source_desc} -> {dataset_txt}")
+    return dataset_txt
 
 
-def export_to_onnx() -> str:
-    """Exports yolo26.pt to a static ONNX graph compatible with RKNN-Toolkit2."""
-    if not Path(PT_MODEL).is_file():
-        print(f"Error: PyTorch checkpoint '{PT_MODEL}' not found.")
+def export_to_onnx(
+    pt_model: str,
+    onnx_model: str,
+    imgsz: int,
+    opset: int = 12,
+) -> str:
+    """Exports the PyTorch checkpoint to a static ONNX model."""
+    pt_path = Path(pt_model)
+    if not pt_path.is_file():
+        print(f"Error: PyTorch checkpoint '{pt_model}' not found.")
         sys.exit(1)
 
-    print(f"--> Exporting '{PT_MODEL}' to ONNX (imgsz={IMG_SIZE}, opset=12, static)...")
-    model = YOLO(PT_MODEL)
-
+    print(f"--> Exporting '{pt_model}' to ONNX (imgsz={imgsz}, opset={opset}, static)...")
+    model = YOLO(str(pt_path))
     exported_path = model.export(
         format="onnx",
-        imgsz=IMG_SIZE,
+        imgsz=imgsz,
         simplify=True,
         dynamic=False,
-        opset=12,
+        opset=opset,
     )
 
-    onnx_path = Path(exported_path) if exported_path else Path(ONNX_MODEL)
-    if not onnx_path.is_file() and Path(ONNX_MODEL).is_file():
-        onnx_path = Path(ONNX_MODEL)
+    candidate = Path(exported_path) if exported_path else Path(onnx_model)
+    if not candidate.is_file() and Path(onnx_model).is_file():
+        candidate = Path(onnx_model)
 
-    if not onnx_path.is_file():
-        print("Error: ONNX export did not produce a valid model file.")
+    if not candidate.is_file():
+        print("Error: ONNX export did not generate a valid file.")
         sys.exit(1)
 
-    if str(onnx_path) != ONNX_MODEL:
-        Path(ONNX_MODEL).write_bytes(onnx_path.read_bytes())
+    if str(candidate.resolve()) != str(Path(onnx_model).resolve()):
+        Path(onnx_model).write_bytes(candidate.read_bytes())
 
-    print(f"--> ONNX ready at '{ONNX_MODEL}' ({Path(ONNX_MODEL).stat().st_size / (1024 * 1024):.2f} MB)")
-    return ONNX_MODEL
+    size_mb = Path(onnx_model).stat().st_size / (1024 * 1024)
+    print(f"--> ONNX model ready at '{onnx_model}' ({size_mb:.2f} MB)")
+    return onnx_model
 
 
-def build_rknn(onnx_path: str, dataset_txt: str) -> None:
-    """Builds and exports an INT8 RKNN model for Rockchip RK3588."""
+def enable_fp16_head_in_cfg(cfg_path: Path, head_patterns: List[str]) -> int:
+    """
+    Updates the RKNN .quantization.cfg generated by hybrid_quantization_step1
+    so detection head / small-object output layers stay in float16 instead of INT8.
+    Returns the number of layers switched to float16.
+    """
+    if not cfg_path.is_file():
+        print(f"Warning: Quantization config '{cfg_path}' not found; skipping FP16 head edit.")
+        return 0
+
+    lines = cfg_path.read_text(encoding="utf-8").splitlines()
+    regexes = [re.compile(pat, re.IGNORECASE) for pat in head_patterns]
+
+    updated_lines: List[str] = []
+    in_custom_section = False
+    fp16_count = 0
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_custom_section = stripped.lower() == "[custom_quantize_layers]"
+            updated_lines.append(line)
+            continue
+
+        # In RKNN .quantization.cfg, layer entries look like:
+        #   /model.21/... = int8   OR   layer_name: int8
+        if in_custom_section and stripped and not stripped.startswith("#"):
+            matched = any(r.search(stripped) for r in regexes)
+            if matched:
+                if "= int8" in line:
+                    line = re.sub(r"=\s*int8\b", "= float16", line, flags=re.IGNORECASE)
+                    fp16_count += 1
+                elif re.search(r":\s*int8\b", line, flags=re.IGNORECASE):
+                    line = re.sub(r":\s*int8\b", ": float16", line, flags=re.IGNORECASE)
+                    fp16_count += 1
+
+        updated_lines.append(line)
+
+    cfg_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    print(f"--> Configured {fp16_count} head/output layers as float16 in '{cfg_path}'.")
+    return fp16_count
+
+
+def build_rknn(
+    onnx_path: str,
+    rknn_path: str,
+    dataset_txt: str,
+    quant_algorithm: str,
+    fp16_head: bool,
+    head_patterns: List[str],
+) -> None:
+    """Builds INT8 or Hybrid (INT8 backbone/neck + FP16 head) RKNN model for RK3588."""
     rknn = RKNN(verbose=True)
 
     try:
-        print("--> Configuring RKNN target for RK3588 (INT8 w8a8)...")
+        print(
+            f"--> Configuring RKNN for RK3588 | dtype=w8a8 | "
+            f"algorithm={quant_algorithm} | fp16_head={fp16_head}"
+        )
         ret = rknn.config(
             mean_values=[[0.0, 0.0, 0.0]],
             std_values=[[255.0, 255.0, 255.0]],
             target_platform="rk3588",
-            quantized_algorithm="kl_divergence",
+            quantized_algorithm=quant_algorithm,
             quantized_dtype="w8a8",
             optimization_level=3,
             disable_rules=["fuse_exmatmul_add_mul_exsoftmax13_exmatmul_to_sdpa"],
@@ -115,27 +198,121 @@ def build_rknn(onnx_path: str, dataset_txt: str) -> None:
             print("Error: rknn.load_onnx() failed.")
             sys.exit(1)
 
-        print("--> Building INT8 RKNN model with calibration dataset...")
-        ret = rknn.build(do_quantization=True, dataset=dataset_txt)
-        if ret != 0:
-            print("Error: rknn.build() failed.")
-            sys.exit(1)
+        if fp16_head:
+            base_name = str(Path(onnx_path).with_suffix(""))
+            cfg_file = Path(f"{base_name}.quantization.cfg")
+            model_file = f"{base_name}.model"
+            data_file = f"{base_name}.data"
 
-        print(f"--> Exporting RKNN model to '{RKNN_MODEL}'...")
-        ret = rknn.export_rknn(RKNN_MODEL)
+            print("--> Running hybrid_quantization_step1 to generate layer quantization config...")
+            ret = rknn.hybrid_quantization_step1(dataset=dataset_txt)
+            if ret != 0:
+                print("Error: rknn.hybrid_quantization_step1() failed.")
+                sys.exit(1)
+
+            enable_fp16_head_in_cfg(cfg_file, head_patterns=head_patterns)
+
+            print("--> Running hybrid_quantization_step2 with FP16 head fallback...")
+            ret = rknn.hybrid_quantization_step2(
+                model_input=model_file,
+                data_input=data_file,
+                model_quantization_cfg=str(cfg_file),
+            )
+            if ret != 0:
+                print("Error: rknn.hybrid_quantization_step2() failed.")
+                sys.exit(1)
+        else:
+            print(f"--> Building full INT8 RKNN model with algorithm='{quant_algorithm}'...")
+            ret = rknn.build(do_quantization=True, dataset=dataset_txt)
+            if ret != 0:
+                print("Error: rknn.build() failed.")
+                sys.exit(1)
+
+        print(f"--> Exporting RKNN model to '{rknn_path}'...")
+        ret = rknn.export_rknn(rknn_path)
         if ret != 0:
             print("Error: rknn.export_rknn() failed.")
             sys.exit(1)
 
-        print(f"--> Success! Generated '{RKNN_MODEL}' for RK3588.")
+        print(f"--> Success! Exported '{rknn_path}' for RK3588.")
     finally:
         rknn.release()
 
 
 def main() -> None:
-    onnx_path = export_to_onnx()
-    dataset_txt = download_and_prepare_dataset()
-    build_rknn(onnx_path, dataset_txt)
+    parser = argparse.ArgumentParser(description="Convert YOLO26 PT/ONNX to RK3588 RKNN")
+    parser.add_argument("--pt", default=os.getenv("PT_MODEL", "yolo26.pt"), help="Input .pt model")
+    parser.add_argument("--onnx", default=os.getenv("ONNX_MODEL", "yolo26.onnx"), help="Output .onnx model")
+    parser.add_argument("--rknn", default=os.getenv("RKNN_MODEL", "yolo26_640_int8.rknn"), help="Output .rknn model")
+    parser.add_argument("--imgsz", type=int, default=int(os.getenv("IMG_SIZE", "640")), help="Input image size")
+    parser.add_argument("--opset", type=int, default=int(os.getenv("ONNX_OPSET", "12")), help="ONNX opset")
+    parser.add_argument("--dataset-txt", default=os.getenv("DATASET_TXT", "dataset.txt"), help="Calibration list path")
+    parser.add_argument("--max-calib", type=int, default=int(os.getenv("MAX_CALIB_IMAGES", "200")), help="Max calibration images")
+    parser.add_argument(
+        "--calib-zip-url",
+        default=os.getenv("CALIB_ZIP_URL", DEFAULT_CALIB_ZIP_URL),
+        help="URL to .zip archive of domain calibration images",
+    )
+    parser.add_argument(
+        "--calib-dir",
+        default=os.getenv("CALIB_DIR", ""),
+        help="Optional local directory of calibration images (if empty, downloads --calib-zip-url)",
+    )
+    parser.add_argument(
+        "--quant-algorithm",
+        choices=["normal", "kl_divergence"],
+        default=os.getenv("QUANT_ALGORITHM", "normal").strip().lower(),
+        help="RKNN calibration algorithm: 'normal' or 'kl_divergence'",
+    )
+    parser.add_argument(
+        "--fp16-head",
+        action="store_true",
+        default=parse_bool_env("FP16_HEAD", default=True),
+        help="Keep detection head / output layers in FP16 for better small-object precision",
+    )
+    parser.add_argument(
+        "--no-fp16-head",
+        action="store_false",
+        dest="fp16_head",
+        help="Disable FP16 head fallback and run pure INT8 quantization",
+    )
+    parser.add_argument(
+        "--head-pattern",
+        action="append",
+        dest="head_patterns",
+        default=None,
+        help="Regex pattern(s) matching detection head layer names to keep in FP16",
+    )
+    args = parser.parse_args()
+
+    default_head_patterns = [
+        r"/model\.21/",          # YOLO26 P2/P3/P4 Detect head in your YAML (layer 21)
+        r"cv2\.|cv3\.|dfl",       # Box regression / classification branches
+        r"output0",              # Final concatenated detection output
+    ]
+    head_patterns = args.head_patterns if args.head_patterns else default_head_patterns
+
+    onnx_path = export_to_onnx(
+        pt_model=args.pt,
+        onnx_model=args.onnx,
+        imgsz=args.imgsz,
+        opset=args.opset,
+    )
+    dataset_txt = prepare_calibration_dataset(
+        dataset_txt=args.dataset_txt,
+        max_images=args.max_calib,
+        calib_zip_url=args.calib_zip_url,
+        calib_dir=args.calib_dir.strip() or None,
+        download_dir=Path(os.getenv("CALIB_DOWNLOAD_DIR", "_downloaded_calib")),
+    )
+    build_rknn(
+        onnx_path=onnx_path,
+        rknn_path=args.rknn,
+        dataset_txt=dataset_txt,
+        quant_algorithm=args.quant_algorithm,
+        fp16_head=args.fp16_head,
+        head_patterns=head_patterns,
+    )
 
 
 if __name__ == "__main__":
