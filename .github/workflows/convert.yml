@@ -1,4 +1,4 @@
-name: Build INT8 YOLO26 RKNN Model (RK3588)
+name: Build YOLO26 RKNN Model for RK3588
 
 on:
   push:
@@ -6,11 +6,19 @@ on:
   workflow_dispatch:
     inputs:
       imgsz:
-        description: "Inference input resolution (e.g., 640 or 512)"
+        description: "Inference input size (640 or 512)"
         required: false
         default: "640"
+      quant_algorithm:
+        description: "Calibration algorithm: normal or kl_divergence"
+        required: false
+        default: "normal"
+      fp16_head:
+        description: "Keep detection head layers in FP16 for tiny objects (true/false)"
+        required: false
+        default: "true"
       calib_zip_url:
-        description: "Direct URL to calibration dataset .zip (defaults to coco128.zip)"
+        description: "Direct URL to calibration dataset .zip"
         required: false
         default: "https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip"
 
@@ -55,23 +63,25 @@ jobs:
             ultralytics \
             rknn-toolkit2
 
-      - name: Convert YOLO26 to RK3588 INT8 RKNN
+      - name: Convert YOLO26 to RK3588 RKNN
         env:
           PT_MODEL: "yolo26.pt"
           ONNX_MODEL: "yolo26.onnx"
-          RKNN_MODEL: "yolo26_${{ inputs.imgsz || '640' }}_int8.rknn"
+          RKNN_MODEL: "yolo26_${{ inputs.imgsz || '640' }}_rk3588.rknn"
           IMG_SIZE: "${{ inputs.imgsz || '640' }}"
-          MAX_CALIB_IMAGES: "400"
+          QUANT_ALGORITHM: "${{ inputs.quant_algorithm || 'normal' }}"
+          FP16_HEAD: "${{ inputs.fp16_head || 'true' }}"
           CALIB_ZIP_URL: "${{ inputs.calib_zip_url || 'https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip' }}"
+          MAX_CALIB_IMAGES: "200"
         run: python convert.py
 
       - name: Verify RKNN Output Artifact
         run: |
-          ls -lh yolo26_*_int8.rknn
+          ls -lh yolo26_*.rknn
 
-      - name: Upload RK3588 INT8 RKNN Model Artifact
+      - name: Upload RK3588 RKNN Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: yolo26-rk3588-int8-rknn
-          path: yolo26_*_int8.rknn
+          name: yolo26-rk3588-rknn
+          path: yolo26_*.rknn
           if-no-files-found: error
