@@ -9,6 +9,10 @@ on:
         description: "Inference input resolution (e.g., 640 or 512)"
         required: false
         default: "640"
+      calib_zip_url:
+        description: "Direct URL to calibration dataset .zip (defaults to coco128.zip)"
+        required: false
+        default: "https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip"
 
 jobs:
   build-rknn-rk3588:
@@ -51,21 +55,6 @@ jobs:
             ultralytics \
             rknn-toolkit2
 
-      - name: Prepare Calibration Dataset (Fallback to COCO128 if no local images)
-        run: |
-          if [ ! -d "calib_images" ] && [ ! -d "datasets/calib/images" ]; then
-            python -c '
-            import urllib.request, zipfile
-            url = "https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip"
-            print("Downloading coco128 fallback calibration set...")
-            urllib.request.urlretrieve(url, "coco128.zip")
-            with zipfile.ZipFile("coco128.zip", "r") as zf:
-                zf.extractall(".")
-            '
-          else
-            echo "Found local calibration images directory; skipping coco128 download."
-          fi
-
       - name: Convert YOLO26 to RK3588 INT8 RKNN
         env:
           PT_MODEL: "yolo26.pt"
@@ -73,6 +62,7 @@ jobs:
           RKNN_MODEL: "yolo26_${{ inputs.imgsz || '640' }}_int8.rknn"
           IMG_SIZE: "${{ inputs.imgsz || '640' }}"
           MAX_CALIB_IMAGES: "200"
+          CALIB_ZIP_URL: "${{ inputs.calib_zip_url || 'https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip' }}"
         run: python convert.py
 
       - name: Verify RKNN Output Artifact
