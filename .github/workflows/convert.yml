@@ -1,63 +1,87 @@
-name: Build INT8 YOLOv8n-seg RKNN Model (RK3588 Hybrid)
+name: Build INT8 YOLO26 RKNN Model (RK3588)
 
 on:
   push:
     branches: [ "main", "master" ]
   workflow_dispatch:
+    inputs:
+      imgsz:
+        description: "Inference input resolution (e.g., 640 or 512)"
+        required: false
+        default: "640"
 
 jobs:
-  build-rknn:
+  build-rknn-rk3588:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Verify yolo26.pt Exists
+        run: |
+          if [ ! -f "yolo26.pt" ]; then
+            echo "Error: yolo26.pt not found in repository root."
+            exit 1
+          fi
+          ls -lh yolo26.pt
+
+      - name: Set up Python 3.10
         uses: actions/setup-python@v5
         with:
-            python-version: '3.10'
+          python-version: "3.10"
 
       - name: Install System Dependencies
         run: |
-            sudo apt-get update
-            sudo apt-get install -y libgl1 libglib2.0-0
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
 
       - name: Install Python Dependencies
         run: |
-            python -m pip install --upgrade pip
-            pip install opencv-python pandas requests pyyaml scipy tqdm matplotlib seaborn onnx-simplifier "onnx<1.19" ultralytics rknn-toolkit2
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir \
+            "numpy<2" \
+            "opencv-python-headless<4.11" \
+            pyyaml \
+            scipy \
+            requests \
+            tqdm \
+            "onnx<1.19" \
+            onnxruntime \
+            onnxslim \
+            ultralytics \
+            rknn-toolkit2
 
-      - name: Create Hybrid Quantization Config File
+      - name: Prepare Calibration Dataset (Fallback to COCO128 if no local images)
         run: |
-          cat << 'EOF' > quantization.cfg
-          [layer_lower_precision]
-          /model.22/cv2/cv2.2/Conv = fp16
-          /model.22/cv3/cv3.2/Conv = fp16
-          /model.22/Sigmoid = fp16
-          EOF
+          if [ ! -d "calib_images" ] && [ ! -d "datasets/calib/images" ]; then
+            python -c '
+            import urllib.request, zipfile
+            url = "https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip"
+            print("Downloading coco128 fallback calibration set...")
+            urllib.request.urlretrieve(url, "coco128.zip")
+            with zipfile.ZipFile("coco128.zip", "r") as zf:
+                zf.extractall(".")
+            '
+          else
+            echo "Found local calibration images directory; skipping coco128 download."
+          fi
 
-      - name: Download Sample Dataset
-        run: |
-          python -c "
-          import urllib.request, zipfile
-          print('Downloading COCO128 dataset for calibration...')
-          url = 'https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip'
-          urllib.request.urlretrieve(url, 'coco128.zip')
-          with zipfile.ZipFile('coco128.zip', 'r') as zip_ref:
-              zip_ref.extractall('.')
-          print('Successfully extracted COCO128 dataset.')
-          "
-
-      - name: Run Hybrid YOLOv8n-seg RKNN Conversion Script
+      - name: Convert YOLO26 to RK3588 INT8 RKNN
+        env:
+          PT_MODEL: "yolo26.pt"
+          ONNX_MODEL: "yolo26.onnx"
+          RKNN_MODEL: "yolo26_${{ inputs.imgsz || '640' }}_int8.rknn"
+          IMG_SIZE: "${{ inputs.imgsz || '640' }}"
+          MAX_CALIB_IMAGES: "200"
         run: python convert.py
 
-      - name: Verify Output File Exists
+      - name: Verify RKNN Output Artifact
         run: |
-          ls -la yolov8n_seg_640_int8.rknn
+          ls -lh yolo26_*_int8.rknn
 
-      - name: Upload INT8 RKNN Model Artifact
+      - name: Upload RK3588 INT8 RKNN Model Artifact
         uses: actions/upload-artifact@v4
         with:
-            name: yolov8n-seg-int8-rknn
-            path: yolov8n_seg_640_int8.rknn
-            if-no-files-found: error
+          name: yolo26-rk3588-int8-rknn
+          path: yolo26_*_int8.rknn
+          if-no-files-found: error
