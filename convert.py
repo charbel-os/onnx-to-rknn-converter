@@ -6,7 +6,7 @@ import sys
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 from rknn.api import RKNN
 from ultralytics import YOLO
@@ -23,7 +23,7 @@ def parse_bool_env(name: str, default: bool = False) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def collect_images_from_dir(root_dir: Path, max_images: int) -> List[str]:
+def collect_images(root_dir: Path, max_images: int) -> List[str]:
     exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
     return sorted(
         str(p.resolve())
@@ -32,63 +32,44 @@ def collect_images_from_dir(root_dir: Path, max_images: int) -> List[str]:
     )[:max_images]
 
 
-def prepare_calibration_dataset(
+def download_calibration_dataset(
+    zip_url: str,
+    download_dir: Path,
     dataset_txt: str,
     max_images: int,
-    calib_zip_url: Optional[str],
-    calib_dir: Optional[str],
-    download_dir: Path,
 ) -> str:
-    """
-    Prepares dataset.txt from a custom domain zip URL (default) or an explicit local directory.
-    """
-    if calib_dir:
-        local_path = Path(calib_dir)
-        if not local_path.is_dir():
-            print(f"Error: Specified --calib-dir '{calib_dir}' does not exist.")
-            sys.exit(1)
-        images = collect_images_from_dir(local_path, max_images)
-        source_desc = f"local directory '{local_path}'"
-    else:
-        url = (calib_zip_url or DEFAULT_CALIB_ZIP_URL).strip()
-        print(f"--> Downloading domain calibration dataset from: {url}")
-        if download_dir.exists():
-            shutil.rmtree(download_dir)
-        download_dir.mkdir(parents=True, exist_ok=True)
+    """Downloads a calibration archive directly (no local folder search) and writes dataset.txt."""
+    print(f"--> Downloading calibration dataset from: {zip_url}")
+    if download_dir.exists():
+        shutil.rmtree(download_dir)
+    download_dir.mkdir(parents=True, exist_ok=True)
 
-        zip_path = download_dir / "calib_domain.zip"
-        extract_dir = download_dir / "extracted"
-        extract_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = download_dir / "calib_dataset.zip"
+    extract_dir = download_dir / "extracted"
+    extract_dir.mkdir(parents=True, exist_ok=True)
 
-        try:
-            urllib.request.urlretrieve(url, zip_path)
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(extract_dir)
-        except Exception as exc:
-            print(f"Error: Failed to download/extract calibration archive: {exc}")
-            sys.exit(1)
+    try:
+        urllib.request.urlretrieve(zip_url, zip_path)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(extract_dir)
+    except Exception as exc:
+        print(f"Error: Failed to download/extract calibration archive: {exc}")
+        sys.exit(1)
 
-        images = collect_images_from_dir(extract_dir, max_images)
-        source_desc = f"downloaded archive '{url}'"
-
+    images = collect_images(extract_dir, max_images=max_images)
     if not images:
-        print(f"Error: No valid calibration images found in {source_desc}.")
+        print(f"Error: No image files found inside '{zip_url}'.")
         sys.exit(1)
 
     with open(dataset_txt, "w", encoding="utf-8") as f:
         f.write("\n".join(images) + "\n")
 
-    print(f"--> Prepared {len(images)} calibration images from {source_desc} -> {dataset_txt}")
+    print(f"--> Prepared {len(images)} downloaded calibration images -> {dataset_txt}")
     return dataset_txt
 
 
-def export_to_onnx(
-    pt_model: str,
-    onnx_model: str,
-    imgsz: int,
-    opset: int = 12,
-) -> str:
-    """Exports the PyTorch checkpoint to a static ONNX model."""
+def export_to_onnx(pt_model: str, onnx_model: str, imgsz: int, opset: int = 12) -> str:
+    """Exports yolo26.pt to a static ONNX graph."""
     pt_path = Path(pt_model)
     if not pt_path.is_file():
         print(f"Error: PyTorch checkpoint '{pt_model}' not found.")
@@ -96,7 +77,7 @@ def export_to_onnx(
 
     print(f"--> Exporting '{pt_model}' to ONNX (imgsz={imgsz}, opset={opset}, static)...")
     model = YOLO(str(pt_path))
-    exported_path = model.export(
+    exported = model.export(
         format="onnx",
         imgsz=imgsz,
         simplify=True,
@@ -104,52 +85,45 @@ def export_to_onnx(
         opset=opset,
     )
 
-    candidate = Path(exported_path) if exported_path else Path(onnx_model)
+    candidate = Path(exported) if exported else Path(onnx_model)
     if not candidate.is_file() and Path(onnx_model).is_file():
         candidate = Path(onnx_model)
 
     if not candidate.is_file():
-        print("Error: ONNX export did not generate a valid file.")
+        print("Error: ONNX export did not create a valid output file.")
         sys.exit(1)
 
     if str(candidate.resolve()) != str(Path(onnx_model).resolve()):
         Path(onnx_model).write_bytes(candidate.read_bytes())
 
     size_mb = Path(onnx_model).stat().st_size / (1024 * 1024)
-    print(f"--> ONNX model ready at '{onnx_model}' ({size_mb:.2f} MB)")
+    print(f"--> Exported ONNX '{onnx_model}' ({size_mb:.2f} MB)")
     return onnx_model
 
 
-def enable_fp16_head_in_cfg(cfg_path: Path, head_patterns: List[str]) -> int:
-    """
-    Updates the RKNN .quantization.cfg generated by hybrid_quantization_step1
-    so detection head / small-object output layers stay in float16 instead of INT8.
-    Returns the number of layers switched to float16.
-    """
+def apply_fp16_head_to_cfg(cfg_path: Path, patterns: List[str]) -> int:
+    """Switches matching head/output layers in .quantization.cfg from int8 to float16."""
     if not cfg_path.is_file():
-        print(f"Warning: Quantization config '{cfg_path}' not found; skipping FP16 head edit.")
+        print(f"Warning: '{cfg_path}' not found; skipping FP16 head layer edits.")
         return 0
 
     lines = cfg_path.read_text(encoding="utf-8").splitlines()
-    regexes = [re.compile(pat, re.IGNORECASE) for pat in head_patterns]
+    regexes = [re.compile(p, re.IGNORECASE) for p in patterns]
 
+    in_custom = False
     updated_lines: List[str] = []
-    in_custom_section = False
     fp16_count = 0
 
     for line in lines:
         stripped = line.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
-            in_custom_section = stripped.lower() == "[custom_quantize_layers]"
+            in_custom = "custom" in stripped.lower()
             updated_lines.append(line)
             continue
 
-        # In RKNN .quantization.cfg, layer entries look like:
-        #   /model.21/... = int8   OR   layer_name: int8
-        if in_custom_section and stripped and not stripped.startswith("#"):
-            matched = any(r.search(stripped) for r in regexes)
-            if matched:
-                if "= int8" in line:
+        if in_custom and stripped and not stripped.startswith("#"):
+            if any(r.search(stripped) for r in regexes):
+                if re.search(r"=\s*int8\b", line, flags=re.IGNORECASE):
                     line = re.sub(r"=\s*int8\b", "= float16", line, flags=re.IGNORECASE)
                     fp16_count += 1
                 elif re.search(r":\s*int8\b", line, flags=re.IGNORECASE):
@@ -159,7 +133,15 @@ def enable_fp16_head_in_cfg(cfg_path: Path, head_patterns: List[str]) -> int:
         updated_lines.append(line)
 
     cfg_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
-    print(f"--> Configured {fp16_count} head/output layers as float16 in '{cfg_path}'.")
+    print(f"--> Set {fp16_count} head/output layers to float16 in '{cfg_path}'.")
+    if fp16_count == 0:
+        tail = [
+            ln.strip() for ln in lines
+            if ln.strip() and not ln.strip().startswith("#") and not ln.strip().startswith("[")
+        ][-12:]
+        print("--> Sample tail entries in .quantization.cfg:")
+        for item in tail:
+            print(f"    {item}")
     return fp16_count
 
 
@@ -171,139 +153,163 @@ def build_rknn(
     fp16_head: bool,
     head_patterns: List[str],
 ) -> None:
-    """Builds INT8 or Hybrid (INT8 backbone/neck + FP16 head) RKNN model for RK3588."""
-    rknn = RKNN(verbose=True)
+    """Builds INT8 or Hybrid (INT8 + FP16 head) RKNN model for RK3588."""
+    common_disable_rules = ["fuse_exmatmul_add_mul_exsoftmax13_exmatmul_to_sdpa"]
 
-    try:
-        print(
-            f"--> Configuring RKNN for RK3588 | dtype=w8a8 | "
-            f"algorithm={quant_algorithm} | fp16_head={fp16_head}"
-        )
-        ret = rknn.config(
-            mean_values=[[0.0, 0.0, 0.0]],
-            std_values=[[255.0, 255.0, 255.0]],
-            target_platform="rk3588",
-            quantized_algorithm=quant_algorithm,
-            quantized_dtype="w8a8",
-            optimization_level=3,
-            disable_rules=["fuse_exmatmul_add_mul_exsoftmax13_exmatmul_to_sdpa"],
-        )
-        if ret != 0:
-            print("Error: rknn.config() failed.")
-            sys.exit(1)
+    if fp16_head:
+        base = str(Path(onnx_path).with_suffix(""))
+        cfg_file = Path(f"{base}.quantization.cfg")
+        model_file = f"{base}.model"
+        data_file = f"{base}.data"
 
-        print(f"--> Loading ONNX model '{onnx_path}'...")
-        ret = rknn.load_onnx(model=onnx_path)
-        if ret != 0:
-            print("Error: rknn.load_onnx() failed.")
-            sys.exit(1)
-
-        if fp16_head:
-            base_name = str(Path(onnx_path).with_suffix(""))
-            cfg_file = Path(f"{base_name}.quantization.cfg")
-            model_file = f"{base_name}.model"
-            data_file = f"{base_name}.data"
-
-            print("--> Running hybrid_quantization_step1 to generate layer quantization config...")
-            ret = rknn.hybrid_quantization_step1(dataset=dataset_txt)
+        # Step 1: Load ONNX, run step1 to generate .model, .data, and .quantization.cfg
+        rknn1 = RKNN(verbose=True)
+        try:
+            print(f"--> [Step 1] Configuring RKNN (rk3588, w8a8, algorithm={quant_algorithm})...")
+            ret = rknn1.config(
+                mean_values=[[0.0, 0.0, 0.0]],
+                std_values=[[255.0, 255.0, 255.0]],
+                target_platform="rk3588",
+                quantized_algorithm=quant_algorithm,
+                quantized_dtype="w8a8",
+                optimization_level=3,
+                disable_rules=common_disable_rules,
+            )
             if ret != 0:
-                print("Error: rknn.hybrid_quantization_step1() failed.")
+                print("Error: rknn1.config() failed.")
                 sys.exit(1)
 
-            enable_fp16_head_in_cfg(cfg_file, head_patterns=head_patterns)
+            ret = rknn1.load_onnx(model=onnx_path)
+            if ret != 0:
+                print("Error: rknn1.load_onnx() failed.")
+                sys.exit(1)
 
-            print("--> Running hybrid_quantization_step2 with FP16 head fallback...")
-            ret = rknn.hybrid_quantization_step2(
+            print("--> [Step 1] Running hybrid_quantization_step1...")
+            ret = rknn1.hybrid_quantization_step1(dataset=dataset_txt)
+            if ret != 0:
+                print("Error: rknn1.hybrid_quantization_step1() failed.")
+                sys.exit(1)
+        finally:
+            rknn1.release()
+
+        apply_fp16_head_to_cfg(cfg_file, head_patterns)
+
+        # Step 2: Fresh RKNN instance WITHOUT calling load_onnx() before hybrid_quantization_step2()
+        rknn2 = RKNN(verbose=True)
+        try:
+            print("--> [Step 2] Configuring RKNN target before hybrid_quantization_step2...")
+            ret = rknn2.config(
+                target_platform="rk3588",
+                optimization_level=3,
+                disable_rules=common_disable_rules,
+            )
+            if ret != 0:
+                print("Error: rknn2.config() failed.")
+                sys.exit(1)
+
+            print("--> [Step 2] Running hybrid_quantization_step2...")
+            ret = rknn2.hybrid_quantization_step2(
                 model_input=model_file,
                 data_input=data_file,
                 model_quantization_cfg=str(cfg_file),
             )
             if ret != 0:
-                print("Error: rknn.hybrid_quantization_step2() failed.")
+                print("Error: rknn2.hybrid_quantization_step2() failed.")
                 sys.exit(1)
-        else:
-            print(f"--> Building full INT8 RKNN model with algorithm='{quant_algorithm}'...")
+
+            ret = rknn2.export_rknn(rknn_path)
+            if ret != 0:
+                print("Error: rknn2.export_rknn() failed.")
+                sys.exit(1)
+
+            print(f"--> Success! Exported hybrid RKNN model '{rknn_path}'.")
+        finally:
+            rknn2.release()
+    else:
+        rknn = RKNN(verbose=True)
+        try:
+            print(f"--> Configuring RKNN (rk3588, w8a8, algorithm={quant_algorithm})...")
+            ret = rknn.config(
+                mean_values=[[0.0, 0.0, 0.0]],
+                std_values=[[255.0, 255.0, 255.0]],
+                target_platform="rk3588",
+                quantized_algorithm=quant_algorithm,
+                quantized_dtype="w8a8",
+                optimization_level=3,
+                disable_rules=common_disable_rules,
+            )
+            if ret != 0:
+                print("Error: rknn.config() failed.")
+                sys.exit(1)
+
+            ret = rknn.load_onnx(model=onnx_path)
+            if ret != 0:
+                print("Error: rknn.load_onnx() failed.")
+                sys.exit(1)
+
             ret = rknn.build(do_quantization=True, dataset=dataset_txt)
             if ret != 0:
                 print("Error: rknn.build() failed.")
                 sys.exit(1)
 
-        print(f"--> Exporting RKNN model to '{rknn_path}'...")
-        ret = rknn.export_rknn(rknn_path)
-        if ret != 0:
-            print("Error: rknn.export_rknn() failed.")
-            sys.exit(1)
+            ret = rknn.export_rknn(rknn_path)
+            if ret != 0:
+                print("Error: rknn.export_rknn() failed.")
+                sys.exit(1)
 
-        print(f"--> Success! Exported '{rknn_path}' for RK3588.")
-    finally:
-        rknn.release()
+            print(f"--> Success! Exported INT8 RKNN model '{rknn_path}'.")
+        finally:
+            rknn.release()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Convert YOLO26 PT/ONNX to RK3588 RKNN")
-    parser.add_argument("--pt", default=os.getenv("PT_MODEL", "yolo26.pt"), help="Input .pt model")
-    parser.add_argument("--onnx", default=os.getenv("ONNX_MODEL", "yolo26.onnx"), help="Output .onnx model")
-    parser.add_argument("--rknn", default=os.getenv("RKNN_MODEL", "yolo26_640_int8.rknn"), help="Output .rknn model")
-    parser.add_argument("--imgsz", type=int, default=int(os.getenv("IMG_SIZE", "640")), help="Input image size")
-    parser.add_argument("--opset", type=int, default=int(os.getenv("ONNX_OPSET", "12")), help="ONNX opset")
-    parser.add_argument("--dataset-txt", default=os.getenv("DATASET_TXT", "dataset.txt"), help="Calibration list path")
-    parser.add_argument("--max-calib", type=int, default=int(os.getenv("MAX_CALIB_IMAGES", "200")), help="Max calibration images")
+    parser = argparse.ArgumentParser(description="Convert YOLO26 PT to RK3588 RKNN")
+    parser.add_argument("--pt", default=os.getenv("PT_MODEL", "yolo26.pt"))
+    parser.add_argument("--onnx", default=os.getenv("ONNX_MODEL", "yolo26.onnx"))
+    parser.add_argument("--rknn", default=os.getenv("RKNN_MODEL", "yolo26_640_rk3588.rknn"))
+    parser.add_argument("--imgsz", type=int, default=int(os.getenv("IMG_SIZE", "640")))
+    parser.add_argument("--opset", type=int, default=int(os.getenv("ONNX_OPSET", "12")))
+    parser.add_argument("--dataset-txt", default=os.getenv("DATASET_TXT", "dataset.txt"))
+    parser.add_argument("--max-calib", type=int, default=int(os.getenv("MAX_CALIB_IMAGES", "200")))
     parser.add_argument(
         "--calib-zip-url",
         default=os.getenv("CALIB_ZIP_URL", DEFAULT_CALIB_ZIP_URL),
-        help="URL to .zip archive of domain calibration images",
-    )
-    parser.add_argument(
-        "--calib-dir",
-        default=os.getenv("CALIB_DIR", ""),
-        help="Optional local directory of calibration images (if empty, downloads --calib-zip-url)",
     )
     parser.add_argument(
         "--quant-algorithm",
         choices=["normal", "kl_divergence"],
         default=os.getenv("QUANT_ALGORITHM", "normal").strip().lower(),
-        help="RKNN calibration algorithm: 'normal' or 'kl_divergence'",
     )
     parser.add_argument(
         "--fp16-head",
         action="store_true",
         default=parse_bool_env("FP16_HEAD", default=True),
-        help="Keep detection head / output layers in FP16 for better small-object precision",
     )
     parser.add_argument(
         "--no-fp16-head",
         action="store_false",
         dest="fp16_head",
-        help="Disable FP16 head fallback and run pure INT8 quantization",
     )
     parser.add_argument(
         "--head-pattern",
         action="append",
         dest="head_patterns",
         default=None,
-        help="Regex pattern(s) matching detection head layer names to keep in FP16",
     )
     args = parser.parse_args()
 
-    default_head_patterns = [
-        r"/model\.21/",          # YOLO26 P2/P3/P4 Detect head in your YAML (layer 21)
-        r"cv2\.|cv3\.|dfl",       # Box regression / classification branches
-        r"output0",              # Final concatenated detection output
+    head_patterns = args.head_patterns or [
+        r"/model\.21/",
+        r"cv2\.|cv3\.|dfl",
+        r"output0",
     ]
-    head_patterns = args.head_patterns if args.head_patterns else default_head_patterns
 
-    onnx_path = export_to_onnx(
-        pt_model=args.pt,
-        onnx_model=args.onnx,
-        imgsz=args.imgsz,
-        opset=args.opset,
-    )
-    dataset_txt = prepare_calibration_dataset(
+    onnx_path = export_to_onnx(args.pt, args.onnx, args.imgsz, args.opset)
+    dataset_txt = download_calibration_dataset(
+        zip_url=args.calib_zip_url,
+        download_dir=Path(os.getenv("CALIB_DOWNLOAD_DIR", "_downloaded_calib")),
         dataset_txt=args.dataset_txt,
         max_images=args.max_calib,
-        calib_zip_url=args.calib_zip_url,
-        calib_dir=args.calib_dir.strip() or None,
-        download_dir=Path(os.getenv("CALIB_DOWNLOAD_DIR", "_downloaded_calib")),
     )
     build_rknn(
         onnx_path=onnx_path,
