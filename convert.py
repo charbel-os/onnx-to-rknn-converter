@@ -14,6 +14,7 @@ from ultralytics import YOLO
 DEFAULT_CALIB_ZIP_URL = (
     "https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip"
 )
+COMMON_DISABLE_RULES = ["fuse_exmatmul_add_mul_exsoftmax13_exmatmul_to_sdpa"]
 
 
 def parse_bool_env(name: str, default: bool = False) -> bool:
@@ -38,7 +39,7 @@ def download_calibration_dataset(
     dataset_txt: str,
     max_images: int,
 ) -> str:
-    """Downloads a calibration archive directly (no local folder search) and writes dataset.txt."""
+    """Downloads a calibration archive directly and writes dataset.txt."""
     print(f"--> Downloading calibration dataset from: {zip_url}")
     if download_dir.exists():
         shutil.rmtree(download_dir)
@@ -69,7 +70,7 @@ def download_calibration_dataset(
 
 
 def export_to_onnx(pt_model: str, onnx_model: str, imgsz: int, opset: int = 12) -> str:
-    """Exports yolo26.pt to a static ONNX graph."""
+    """Exports yolo26.pt to a static ONNX graph compatible with RKNN-Toolkit2."""
     pt_path = Path(pt_model)
     if not pt_path.is_file():
         print(f"Error: PyTorch checkpoint '{pt_model}' not found.")
@@ -102,7 +103,10 @@ def export_to_onnx(pt_model: str, onnx_model: str, imgsz: int, opset: int = 12) 
 
 
 def apply_fp16_head_to_cfg(cfg_path: Path, patterns: List[str]) -> int:
-    """Switches matching head/output layers in .quantization.cfg from int8 to float16."""
+    """
+    Updates matching head/output layer entries in RKNN's .quantization.cfg
+    from int8 to float16 while avoiding numeric calibration fields.
+    """
     if not cfg_path.is_file():
         print(f"Warning: '{cfg_path}' not found; skipping FP16 head layer edits.")
         return 0
@@ -110,36 +114,43 @@ def apply_fp16_head_to_cfg(cfg_path: Path, patterns: List[str]) -> int:
     lines = cfg_path.read_text(encoding="utf-8").splitlines()
     regexes = [re.compile(p, re.IGNORECASE) for p in patterns]
 
-    in_custom = False
+    active_match = False
     updated_lines: List[str] = []
     fp16_count = 0
 
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            in_custom = "custom" in stripped.lower()
-            updated_lines.append(line)
-            continue
+        indent_len = len(line) - len(line.lstrip(" "))
 
-        if in_custom and stripped and not stripped.startswith("#"):
-            if any(r.search(stripped) for r in regexes):
-                if re.search(r"=\s*int8\b", line, flags=re.IGNORECASE):
-                    line = re.sub(r"=\s*int8\b", "= float16", line, flags=re.IGNORECASE)
-                    fp16_count += 1
-                elif re.search(r":\s*int8\b", line, flags=re.IGNORECASE):
-                    line = re.sub(r":\s*int8\b", ": float16", line, flags=re.IGNORECASE)
-                    fp16_count += 1
+        if stripped and not stripped.startswith("#"):
+            if indent_len <= 2:
+                active_match = any(r.search(stripped) for r in regexes)
+            elif any(r.search(stripped) for r in regexes):
+                active_match = True
+
+            if active_match or any(r.search(stripped) for r in regexes):
+                is_stat_field = re.search(
+                    r"\b(min|max|scale|zero_point|ori_min|ori_max)\b",
+                    stripped,
+                    flags=re.IGNORECASE,
+                )
+                if not is_stat_field and re.search(r"\bint8\b", stripped, flags=re.IGNORECASE):
+                    new_line = re.sub(r"\bint8\b", "float16", line, flags=re.IGNORECASE)
+                    if new_line != line:
+                        line = new_line
+                        fp16_count += 1
 
         updated_lines.append(line)
 
     cfg_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
-    print(f"--> Set {fp16_count} head/output layers to float16 in '{cfg_path}'.")
+    print(f"--> Set {fp16_count} head/output entries to float16 in '{cfg_path}'.")
     if fp16_count == 0:
         tail = [
-            ln.strip() for ln in lines
-            if ln.strip() and not ln.strip().startswith("#") and not ln.strip().startswith("[")
-        ][-12:]
-        print("--> Sample tail entries in .quantization.cfg:")
+            ln.strip()
+            for ln in lines
+            if ln.strip() and not ln.strip().startswith("#")
+        ][-20:]
+        print("--> Sample tail lines in .quantization.cfg:")
         for item in tail:
             print(f"    {item}")
     return fp16_count
@@ -154,18 +165,18 @@ def build_rknn(
     head_patterns: List[str],
 ) -> None:
     """Builds INT8 or Hybrid (INT8 + FP16 head) RKNN model for RK3588."""
-    common_disable_rules = ["fuse_exmatmul_add_mul_exsoftmax13_exmatmul_to_sdpa"]
-
     if fp16_head:
         base = str(Path(onnx_path).with_suffix(""))
         cfg_file = Path(f"{base}.quantization.cfg")
         model_file = f"{base}.model"
         data_file = f"{base}.data"
 
-        # Step 1: Load ONNX, run step1 to generate .model, .data, and .quantization.cfg
+        # Step 1: Configure, load ONNX, and run hybrid_quantization_step1
         rknn1 = RKNN(verbose=True)
         try:
-            print(f"--> [Step 1] Configuring RKNN (rk3588, w8a8, algorithm={quant_algorithm})...")
+            print(
+                f"--> [Step 1] Configuring RKNN (rk3588, w8a8, algorithm={quant_algorithm})..."
+            )
             ret = rknn1.config(
                 mean_values=[[0.0, 0.0, 0.0]],
                 std_values=[[255.0, 255.0, 255.0]],
@@ -173,7 +184,7 @@ def build_rknn(
                 quantized_algorithm=quant_algorithm,
                 quantized_dtype="w8a8",
                 optimization_level=3,
-                disable_rules=common_disable_rules,
+                disable_rules=COMMON_DISABLE_RULES,
             )
             if ret != 0:
                 print("Error: rknn1.config() failed.")
@@ -194,19 +205,9 @@ def build_rknn(
 
         apply_fp16_head_to_cfg(cfg_file, head_patterns)
 
-        # Step 2: Fresh RKNN instance WITHOUT calling load_onnx() before hybrid_quantization_step2()
+        # Step 2: Fresh RKNN instance — do NOT call load_onnx() or rknn2.config()
         rknn2 = RKNN(verbose=True)
         try:
-            print("--> [Step 2] Configuring RKNN target before hybrid_quantization_step2...")
-            ret = rknn2.config(
-                target_platform="rk3588",
-                optimization_level=3,
-                disable_rules=common_disable_rules,
-            )
-            if ret != 0:
-                print("Error: rknn2.config() failed.")
-                sys.exit(1)
-
             print("--> [Step 2] Running hybrid_quantization_step2...")
             ret = rknn2.hybrid_quantization_step2(
                 model_input=model_file,
@@ -217,6 +218,7 @@ def build_rknn(
                 print("Error: rknn2.hybrid_quantization_step2() failed.")
                 sys.exit(1)
 
+            print(f"--> [Step 2] Exporting RKNN model to '{rknn_path}'...")
             ret = rknn2.export_rknn(rknn_path)
             if ret != 0:
                 print("Error: rknn2.export_rknn() failed.")
@@ -228,7 +230,9 @@ def build_rknn(
     else:
         rknn = RKNN(verbose=True)
         try:
-            print(f"--> Configuring RKNN (rk3588, w8a8, algorithm={quant_algorithm})...")
+            print(
+                f"--> Configuring RKNN (rk3588, w8a8, algorithm={quant_algorithm})..."
+            )
             ret = rknn.config(
                 mean_values=[[0.0, 0.0, 0.0]],
                 std_values=[[255.0, 255.0, 255.0]],
@@ -236,7 +240,7 @@ def build_rknn(
                 quantized_algorithm=quant_algorithm,
                 quantized_dtype="w8a8",
                 optimization_level=3,
-                disable_rules=common_disable_rules,
+                disable_rules=COMMON_DISABLE_RULES,
             )
             if ret != 0:
                 print("Error: rknn.config() failed.")
@@ -252,6 +256,7 @@ def build_rknn(
                 print("Error: rknn.build() failed.")
                 sys.exit(1)
 
+            print(f"--> Exporting RKNN model to '{rknn_path}'...")
             ret = rknn.export_rknn(rknn_path)
             if ret != 0:
                 print("Error: rknn.export_rknn() failed.")
@@ -270,7 +275,9 @@ def main() -> None:
     parser.add_argument("--imgsz", type=int, default=int(os.getenv("IMG_SIZE", "640")))
     parser.add_argument("--opset", type=int, default=int(os.getenv("ONNX_OPSET", "12")))
     parser.add_argument("--dataset-txt", default=os.getenv("DATASET_TXT", "dataset.txt"))
-    parser.add_argument("--max-calib", type=int, default=int(os.getenv("MAX_CALIB_IMAGES", "200")))
+    parser.add_argument(
+        "--max-calib", type=int, default=int(os.getenv("MAX_CALIB_IMAGES", "200"))
+    )
     parser.add_argument(
         "--calib-zip-url",
         default=os.getenv("CALIB_ZIP_URL", DEFAULT_CALIB_ZIP_URL),
