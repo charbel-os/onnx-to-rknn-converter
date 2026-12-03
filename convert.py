@@ -1,5 +1,8 @@
 import os
+import shutil
 import sys
+import urllib.request
+import zipfile
 from pathlib import Path
 from ultralytics import YOLO
 from rknn.api import RKNN
@@ -11,38 +14,47 @@ DATASET_TXT = os.getenv("DATASET_TXT", "dataset.txt")
 IMG_SIZE = int(os.getenv("IMG_SIZE", "640"))
 MAX_CALIB_IMAGES = int(os.getenv("MAX_CALIB_IMAGES", "200"))
 
+CALIB_ZIP_URL = os.getenv(
+    "CALIB_ZIP_URL",
+    "https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip",
+)
+CALIB_DOWNLOAD_DIR = Path(os.getenv("CALIB_DOWNLOAD_DIR", "_downloaded_calib"))
 
-def generate_dataset_txt() -> str:
-    """Generates dataset.txt for RKNN INT8 calibration using domain images first, then coco128."""
-    print("--> Generating dataset.txt for INT8 calibration...")
-    candidate_dirs = [
-        "calib_images",
-        "datasets/calib/images",
-        "coco128/images/train2017",
-        "coco128/images",
-        "datasets/coco128/images/train2017",
-    ]
 
-    image_dir = next((d for d in candidate_dirs if Path(d).is_dir()), None)
-    if not image_dir:
-        print(f"Error: No calibration image directory found in: {candidate_dirs}")
+def download_and_prepare_dataset() -> str:
+    """Downloads calibration archive directly and writes dataset.txt without local search."""
+    print(f"--> Downloading calibration dataset from: {CALIB_ZIP_URL}")
+    if CALIB_DOWNLOAD_DIR.exists():
+        shutil.rmtree(CALIB_DOWNLOAD_DIR)
+    CALIB_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+    zip_path = CALIB_DOWNLOAD_DIR / "calib_dataset.zip"
+    extract_dir = CALIB_DOWNLOAD_DIR / "extracted"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        urllib.request.urlretrieve(CALIB_ZIP_URL, zip_path)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(extract_dir)
+    except Exception as exc:
+        print(f"Error: Failed to download or extract calibration dataset: {exc}")
         sys.exit(1)
 
     exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
     images = sorted(
         str(p.resolve())
-        for p in Path(image_dir).rglob("*")
+        for p in extract_dir.rglob("*")
         if p.is_file() and p.suffix.lower() in exts
     )[:MAX_CALIB_IMAGES]
 
     if not images:
-        print(f"Error: No valid images found in '{image_dir}'.")
+        print(f"Error: No image files found inside downloaded archive '{CALIB_ZIP_URL}'.")
         sys.exit(1)
 
     with open(DATASET_TXT, "w", encoding="utf-8") as f:
         f.write("\n".join(images) + "\n")
 
-    print(f"--> Using '{image_dir}' with {len(images)} calibration images -> {DATASET_TXT}")
+    print(f"--> Prepared {len(images)} downloaded calibration images -> {DATASET_TXT}")
     return DATASET_TXT
 
 
@@ -55,8 +67,6 @@ def export_to_onnx() -> str:
     print(f"--> Exporting '{PT_MODEL}' to ONNX (imgsz={IMG_SIZE}, opset=12, static)...")
     model = YOLO(PT_MODEL)
 
-    # Note: For YOLO26 end-to-end models, verify whether nms=False suits your runtime
-    # post-processing (NMS-free 1-to-1 detections vs standard outputs).
     exported_path = model.export(
         format="onnx",
         imgsz=IMG_SIZE,
@@ -93,6 +103,7 @@ def build_rknn(onnx_path: str, dataset_txt: str) -> None:
             quantized_algorithm="kl_divergence",
             quantized_dtype="w8a8",
             optimization_level=3,
+            disable_rules=["fuse_exmatmul_add_mul_exsoftmax13_exmatmul_to_sdpa"],
         )
         if ret != 0:
             print("Error: rknn.config() failed.")
@@ -123,7 +134,7 @@ def build_rknn(onnx_path: str, dataset_txt: str) -> None:
 
 def main() -> None:
     onnx_path = export_to_onnx()
-    dataset_txt = generate_dataset_txt()
+    dataset_txt = download_and_prepare_dataset()
     build_rknn(onnx_path, dataset_txt)
 
 
