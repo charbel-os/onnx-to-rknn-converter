@@ -1,96 +1,131 @@
-import sys
 import os
+import sys
+from pathlib import Path
 from ultralytics import YOLO
 from rknn.api import RKNN
 
-ONNX_MODEL = 'yolov8n-seg.onnx'
-RKNN_MODEL = 'yolov8n_seg_640_int8.rknn'
-DATASET_TXT = 'dataset.txt'
+PT_MODEL = os.getenv("PT_MODEL", "yolo26.pt")
+ONNX_MODEL = os.getenv("ONNX_MODEL", "yolo26.onnx")
+RKNN_MODEL = os.getenv("RKNN_MODEL", "yolo26_640_int8.rknn")
+DATASET_TXT = os.getenv("DATASET_TXT", "dataset.txt")
+IMG_SIZE = int(os.getenv("IMG_SIZE", "640"))
+MAX_CALIB_IMAGES = int(os.getenv("MAX_CALIB_IMAGES", "200"))
 
-def generate_dataset_txt():
-    """Generates the dataset.txt file listing image paths for RKNN INT8 calibration (200 images)."""
-    print('--> Generating dataset.txt for INT8 calibration...')
-    possible_dirs = [
-        'coco128/images/train2017',
-        'coco128/images',
-        'datasets/coco128/images/train2017'
+
+def generate_dataset_txt() -> str:
+    """Generates dataset.txt for RKNN INT8 calibration using domain images first, then coco128."""
+    print("--> Generating dataset.txt for INT8 calibration...")
+    candidate_dirs = [
+        "calib_images",
+        "datasets/calib/images",
+        "coco128/images/train2017",
+        "coco128/images",
+        "datasets/coco128/images/train2017",
     ]
-    
-    image_dir = None
-    for d in possible_dirs:
-        if os.path.exists(d):
-            image_dir = d
-            break
-            
+
+    image_dir = next((d for d in candidate_dirs if Path(d).is_dir()), None)
     if not image_dir:
-        print(f"Error: Calibration image directory not found in expected paths: {possible_dirs}")
+        print(f"Error: No calibration image directory found in: {candidate_dirs}")
         sys.exit(1)
-        
-    print(f"--> Using image directory: {image_dir}")
-    # Increased calibration images limit to 200
-    images = [os.path.join(image_dir, img) for img in os.listdir(image_dir) if img.lower().endswith(('.jpg', '.jpeg', '.png'))][:200]
-    
+
+    exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    images = sorted(
+        str(p.resolve())
+        for p in Path(image_dir).rglob("*")
+        if p.is_file() and p.suffix.lower() in exts
+    )[:MAX_CALIB_IMAGES]
+
     if not images:
-        print(f"Error: No images found in {image_dir}!")
-        sys.exit(1)
-    
-    with open(DATASET_TXT, 'w') as f:
-        for img_path in images:
-            f.write(f"{img_path}\n")
-    print(f'--> Created {DATASET_TXT} with {len(images)} calibration images.')
-
-def main():
-    # Step A: Export YOLOv8n-seg PyTorch to ONNX first
-    print('--> Exporting YOLOv8n-seg PyTorch model to ONNX...')
-    model = YOLO('yolov8n-seg.pt')
-    model.export(format='onnx', imgsz=640, simplify=True, dynamic=False, opset=12)
-    
-    if not os.path.exists(ONNX_MODEL):
-        print("Error: ONNX export failed to generate 'yolov8n-seg.onnx'.")
+        print(f"Error: No valid images found in '{image_dir}'.")
         sys.exit(1)
 
-    # Step B: Generate calibration dataset text file (200 images)
-    generate_dataset_txt()
+    with open(DATASET_TXT, "w", encoding="utf-8") as f:
+        f.write("\n".join(images) + "\n")
 
-    # Step C: Initialize RKNN API
+    print(f"--> Using '{image_dir}' with {len(images)} calibration images -> {DATASET_TXT}")
+    return DATASET_TXT
+
+
+def export_to_onnx() -> str:
+    """Exports yolo26.pt to a static ONNX graph compatible with RKNN-Toolkit2."""
+    if not Path(PT_MODEL).is_file():
+        print(f"Error: PyTorch checkpoint '{PT_MODEL}' not found.")
+        sys.exit(1)
+
+    print(f"--> Exporting '{PT_MODEL}' to ONNX (imgsz={IMG_SIZE}, opset=12, static)...")
+    model = YOLO(PT_MODEL)
+
+    # Note: For YOLO26 end-to-end models, verify whether nms=False suits your runtime
+    # post-processing (NMS-free 1-to-1 detections vs standard outputs).
+    exported_path = model.export(
+        format="onnx",
+        imgsz=IMG_SIZE,
+        simplify=True,
+        dynamic=False,
+        opset=12,
+    )
+
+    onnx_path = Path(exported_path) if exported_path else Path(ONNX_MODEL)
+    if not onnx_path.is_file() and Path(ONNX_MODEL).is_file():
+        onnx_path = Path(ONNX_MODEL)
+
+    if not onnx_path.is_file():
+        print("Error: ONNX export did not produce a valid model file.")
+        sys.exit(1)
+
+    if str(onnx_path) != ONNX_MODEL:
+        Path(ONNX_MODEL).write_bytes(onnx_path.read_bytes())
+
+    print(f"--> ONNX ready at '{ONNX_MODEL}' ({Path(ONNX_MODEL).stat().st_size / (1024 * 1024):.2f} MB)")
+    return ONNX_MODEL
+
+
+def build_rknn(onnx_path: str, dataset_txt: str) -> None:
+    """Builds and exports an INT8 RKNN model for Rockchip RK3588."""
     rknn = RKNN(verbose=True)
 
-    # 1. Configure pre-processing and target platform for full INT8 quantization
-    print('--> Configuring model target for RK3588 (Full INT8)...')
-    config_kwargs = {
-        'mean_values': [[0, 0, 0]], 
-        'std_values': [[255, 255, 255]], 
-        'target_platform': 'rk3588',
-        'quantized_algorithm': 'kl_divergence',
-        'quantized_dtype': 'w8a8',
-        'optimization_level': 3
-    }
+    try:
+        print("--> Configuring RKNN target for RK3588 (INT8 w8a8)...")
+        ret = rknn.config(
+            mean_values=[[0.0, 0.0, 0.0]],
+            std_values=[[255.0, 255.0, 255.0]],
+            target_platform="rk3588",
+            quantized_algorithm="kl_divergence",
+            quantized_dtype="w8a8",
+            optimization_level=3,
+        )
+        if ret != 0:
+            print("Error: rknn.config() failed.")
+            sys.exit(1)
 
-    rknn.config(**config_kwargs)
+        print(f"--> Loading ONNX model '{onnx_path}'...")
+        ret = rknn.load_onnx(model=onnx_path)
+        if ret != 0:
+            print("Error: rknn.load_onnx() failed.")
+            sys.exit(1)
 
-    # 2. Load ONNX model
-    print(f'--> Loading ONNX model into RKNN: {ONNX_MODEL}')
-    ret = rknn.load_onnx(model=ONNX_MODEL)
-    if ret != 0:
-        print('Load ONNX failed!')
-        sys.exit(1)
+        print("--> Building INT8 RKNN model with calibration dataset...")
+        ret = rknn.build(do_quantization=True, dataset=dataset_txt)
+        if ret != 0:
+            print("Error: rknn.build() failed.")
+            sys.exit(1)
 
-    # 3. Build model with full INT8 Quantization Enabled
-    print('--> Building Full INT8 RKNN segmentation model (with calibration)...')
-    ret = rknn.build(do_quantization=True, dataset=DATASET_TXT)
-    if ret != 0:
-        print('Build failed!')
-        sys.exit(1)
+        print(f"--> Exporting RKNN model to '{RKNN_MODEL}'...")
+        ret = rknn.export_rknn(RKNN_MODEL)
+        if ret != 0:
+            print("Error: rknn.export_rknn() failed.")
+            sys.exit(1)
 
-    # 4. Export RKNN model
-    print(f'--> Exporting RKNN model to {RKNN_MODEL}...')
-    ret = rknn.export_rknn(RKNN_MODEL)
-    if ret != 0:
-        print('Export RKNN failed!')
-        sys.exit(1)
+        print(f"--> Success! Generated '{RKNN_MODEL}' for RK3588.")
+    finally:
+        rknn.release()
 
-    print('--> Full INT8 Segmentation Quantization and Export completed successfully!')
-    rknn.release()
 
-if __name__ == '__main__':
+def main() -> None:
+    onnx_path = export_to_onnx()
+    dataset_txt = generate_dataset_txt()
+    build_rknn(onnx_path, dataset_txt)
+
+
+if __name__ == "__main__":
     main()
