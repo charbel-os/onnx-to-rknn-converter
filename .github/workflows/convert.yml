@@ -1,4 +1,4 @@
-name: Build YOLO26 FP16 RKNN Model for RK3588
+name: Build YOLO FP16 RKNN Model for RK3588
 
 on:
   push:
@@ -9,6 +9,10 @@ on:
         description: "Inference input size (640 or 512)"
         required: false
         default: "640"
+      rknn_version:
+        description: "RKNN-Toolkit2 version (e.g., 2.3.2 or 2.3.0 to match librknnrt)"
+        required: false
+        default: "2.3.2"
 
 jobs:
   build-rknn-rk3588:
@@ -36,9 +40,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
 
       - name: Install Python Dependencies
+        env:
+          RKNN_VERSION: "${{ inputs.rknn_version || '2.3.2' }}"
         run: |
           python -m pip install --upgrade pip
           pip install --no-cache-dir \
+            "setuptools<81" \
             "numpy<2" \
             "opencv-python-headless<4.11" \
             pyyaml \
@@ -49,14 +56,16 @@ jobs:
             onnxruntime \
             onnxslim \
             ultralytics \
-            rknn-toolkit2==2.3.2
+            "rknn-toolkit2==${RKNN_VERSION}"
+          python -c "import rknn; from rknn.api import RKNN; print('RKNN import OK')"
 
-      - name: Convert YOLO26 to FP16 RK3588 RKNN
+      - name: Convert YOLO to FP16 RKNN
         env:
           PT_MODEL: "yolo26.pt"
           ONNX_MODEL: "yolo26.onnx"
           RKNN_MODEL: "yolo26_${{ inputs.imgsz || '640' }}_fp16_rk3588.rknn"
           IMG_SIZE: "${{ inputs.imgsz || '640' }}"
+          RKNN_TARGET: "rk3588"
         run: python convert.py
 
       - name: Verify RKNN Output Artifact
