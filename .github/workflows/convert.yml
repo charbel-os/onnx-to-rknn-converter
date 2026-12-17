@@ -49,7 +49,7 @@ jobs:
             onnxruntime \
             onnxslim \
             ultralytics \
-            rknn-toolkit2
+            rknn-toolkit2==2.3.2
 
       - name: Convert YOLO26 to FP16 RK3588 RKNN
         env:
